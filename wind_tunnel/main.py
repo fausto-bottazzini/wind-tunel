@@ -3,7 +3,8 @@
 import numpy as np
 import pygame
 import json
-import os
+import sys
+from pathlib import Path
 
 # --------- configuración general --------- #
 
@@ -36,23 +37,37 @@ domain_z = dict(xmin=-5, xmax=5, ymin=-2, ymax=2)
 mode_static = 0
 mode_evolve = 1
 
-state_file = "state.json"
+STATE_FILE = Path(__file__).resolve().parents[1] / "state.json"
 
 # --------- Carga estado --------- #
 
 def load_state():
     """Carga el estado del perfil desde un archivo JSON."""
-    if not os.path.exists("state.json"):
-        return 1.0, 1.0, 0.0, 0.0  # valores por defecto: r, a, xc, yc
-    with open("state.json", "r") as f:
-        state = json.load(f)
-        return state["r"], state["a"], state["xc"], state["yc"]
+    default = {"a": 1.0, "xc": -0.15, "yc": 0.18}
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        a = float(state["a"])
+        xc = float(state["xc"])
+        yc = float(state["yc"])
+        constrained = bool(state.get("constrained", True))
+        r = float(state.get("r", abs(a - complex(xc, yc))))
+        if (not np.isfinite((r, a, xc, yc)).all() or r <= 0 or a <= 0
+                or (constrained and xc >= 0)):
+            raise ValueError
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        a, xc, yc = default["a"], default["xc"], default["yc"]
+        constrained = True
+
+    if constrained:
+        r = abs(a - complex(xc, yc))
+    return r, a, xc, yc, constrained
     
-r, a, xc, yc = load_state()
+r, a, xc, yc, constrained = load_state()
 z0 = xc + 1j*yc
 
 # --------- Utilidades --------- #
-gamma = 4*np.pi*U0*r*np.sin(alpha) # condicion de Kutta
+beta = np.angle(a - z0)
+gamma = 4 * np.pi * U0 * r * np.sin(beta - alpha) if constrained else 0.0
 
 # (Plano ζ)
 def velocity_zeta(zeta):
@@ -62,10 +77,33 @@ def velocity_zeta(zeta):
         return 0.0 + 0.0j
     # dW/dz = U0*(1 - r^2/zt^2) - i*Gamma/(2*pi*zt)
     # la convención: W' = u - i v, por lo que el desplazamiento físico dz/dt = conj(W')
-    return (U * (1 - (r**2)/(zt**2)) - 1j * gamma/(2 * np.pi * zt))
+    return U - np.conj(U) * (r**2)/(zt**2) - 1j * gamma/(2 * np.pi * zt)
 
 def joukowski(zeta):
+    if abs(zeta) <= 1e-12:
+        raise ValueError("La transformación de Joukowski no está definida en ζ = 0")
     return zeta + a**2 / zeta
+
+
+def check_model():
+    """Comprueba la cúspide, la impermeabilidad y la condición de Kutta."""
+    theta = np.linspace(0, 2 * np.pi, 720, endpoint=False)
+    boundary = z0 + r * np.exp(1j * theta)
+    velocity = np.conj(np.array([velocity_zeta(point) for point in boundary]))
+    normal = np.exp(1j * theta)
+    assert np.max(np.abs(np.real(velocity * np.conj(normal)))) < 1e-10
+    if constrained:
+        assert np.isclose(r, abs(a - z0), atol=1e-12)
+        assert abs(velocity_zeta(a)) < 1e-10
+    else:
+        assert gamma == 0
+
+
+check_model()
+
+if "--check" in sys.argv:
+    print("Modelo verificado correctamente.")
+    raise SystemExit
 
 # streamlines
 def integrate_streamline(z_init, n_steps, ds):
@@ -156,6 +194,30 @@ def draw_axes_physical(screen):
     sx2, sy2 = world_to_screen_physical(0, domain_z["ymax"])
     pygame.draw.line(screen, AXIS_COLOR, (sx1, sy1), (sx2, sy2), 1)
 
+
+def mapped_screen_points(points):
+    result = []
+    for point in points:
+        if abs(point) <= 0.05:
+            result.append(None)
+        else:
+            mapped = joukowski(point)
+            result.append(world_to_screen_physical(mapped.real, mapped.imag))
+    return result
+
+
+def draw_curve(points, color, width, closed=False):
+    if closed and None not in points:
+        pygame.draw.lines(screen, color, True, points, width)
+        return
+    segment = []
+    for point in points + [None]:
+        if point is None:
+            if len(segment) > 1:
+                pygame.draw.lines(screen, color, False, segment, width)
+            segment = []
+        else:
+            segment.append(point)
 def draw_physical_panel(k=None):
     """Dibuja el plano físico (transformación de Joukowski) y las streamlines transformadas.
 
@@ -163,22 +225,11 @@ def draw_physical_panel(k=None):
     """
     draw_axes_physical(screen)
 
-    # dibujar airefoil transformado
-    zeta_circle = [xc + r * np.cos(th) + 1j*(yc + r * np.sin(th)) for th in np.linspace(0, 2*np.pi, 400)]
-    z_air = [joukowski(zc) for zc in zeta_circle]
-    pts_air = [world_to_screen_physical(z.real, z.imag) for z in z_air]
-    if len(pts_air) > 1:
-        pygame.draw.lines(screen, (255, 180, 100), True, pts_air, 2)
+    draw_curve(airfoil_points, (255, 180, 100), 2, closed=True)
 
-    # dibujar streamlines mapeadas desde zeta
-    for traj in stremlines:
-        if k is None:
-            mapped = [joukowski(zeta_pt) for zeta_pt in traj]
-        else:
-            mapped = [joukowski(zeta_pt) for zeta_pt in traj[:k]]
-        pts = [world_to_screen_physical(z.real, z.imag) for z in mapped]
-        if len(pts) > 1:
-            pygame.draw.lines(screen, STREAM_COLOR, False, pts, 2)
+    for points in physical_streamline_points:
+        pts = points if k is None else points[:k]
+        draw_curve(pts, STREAM_COLOR, 2)
 
 def draw_axes(screen):
     # eje x
@@ -198,6 +249,19 @@ font = pygame.font.SysFont('consolas', 18)
 screen = pygame.display.set_mode((width, height))
 pygame.display.set_caption("Tubo de viento")
 clock = pygame.time.Clock()
+
+# La geometría es estática: se transforma una sola vez, no en cada cuadro.
+zeta_circle = [z0 + r * np.exp(1j * th) for th in np.linspace(0, 2*np.pi, 400)]
+circle_points = [world_to_screen_zeta(z.real, z.imag) for z in zeta_circle]
+airfoil_points = mapped_screen_points(zeta_circle)
+zeta_streamline_points = [
+    [world_to_screen_zeta(z.real, z.imag) for z in traj]
+    for traj in stremlines
+]
+physical_streamline_points = [
+    mapped_screen_points(traj)
+    for traj in stremlines
+]
 
 # estado
 mode = mode_static
@@ -224,19 +288,13 @@ while running:
     draw_axes(screen)
 
     # Círculo del cilindro en el plano ζ (panel superior)
-    circle_pts = []
-    for th in np.linspace(0, 2*np.pi, 300):
-        x = xc + r * np.cos(th)
-        y = yc + r * np.sin(th)
-        circle_pts.append(world_to_screen_zeta(x, y))
-    if len(circle_pts) > 1:
-        pygame.draw.lines(screen, CIRCLE_COLOR, True, circle_pts, 2)
+    if len(circle_points) > 1:
+        pygame.draw.lines(screen, CIRCLE_COLOR, True, circle_points, 2)
 
     # streamlines
     k = None
     if mode == mode_static:
-        for traj in stremlines:
-            points = [world_to_screen_zeta(z.real, z.imag) for z in traj]
+        for points in zeta_streamline_points:
             if len(points) > 1:
                 pygame.draw.lines(screen, STREAM_COLOR, False, points, 2)
     else:
@@ -244,10 +302,10 @@ while running:
         k = int(inject_step)
         if k < 1:
             k = 1
-        for traj in stremlines:
-            points = [world_to_screen_zeta(z.real, z.imag) for z in traj[:k]]
-            if len(points) > 1:
-                pygame.draw.lines(screen, STREAM_COLOR, False, points, 2)
+        for points in zeta_streamline_points:
+            partial = points[:k]
+            if len(partial) > 1:
+                pygame.draw.lines(screen, STREAM_COLOR, False, partial, 2)
 
         inject_step += injected_speed
         # cuando la inyección llega al final volver a modo estático
@@ -258,14 +316,20 @@ while running:
     # info 
     txt = f"Modo: {'Evolutivo' if mode == mode_evolve else 'Estático'} (Presiona ESP para cambiar modo)"      
     alpha_txt = f"α = {np.degrees(alpha):.2f}°"
-    L_txt = f"L = ρU₀Γ = {U0*gamma*rho:.3f}"
+    lift = -rho * U0 * gamma
+    L_txt = f"L' = -ρU₀Γ = {lift:.3f}"
     
+    top_h = height // 2 - sep_pixels // 2
     screen.blit(font.render(txt, True, (200,200,200)), (5,2.5))
+    screen.blit(font.render("Plano del cilindro ζ", True, (200,200,200)), (5,22))
+    screen.blit(font.render("Plano físico z", True, (200,200,200)), (5, top_h + 8))
+    warning_color = BG_COLOR if constrained else (255, 80, 80)
+    screen.blit(font.render("MODO GENERAL", True, warning_color), (700, 50))
+    screen.blit(font.render("No aplica Kutta", True, warning_color), (700, 72))
     screen.blit(font.render(alpha_txt, True, (200,200,200)), (685,410))
     screen.blit(font.render(L_txt, True, (200,200,200)), (685,430))
 
     # separador horizontal (divide zeta arriba / físico abajo)
-    top_h = height // 2 - sep_pixels // 2
     pygame.draw.rect(screen, (255,255,255), (0, top_h, width, sep_pixels))
     # dibujar panel físico (transformado) en la mitad inferior
     draw_physical_panel(k=k)
